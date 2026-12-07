@@ -14,6 +14,7 @@ def clients():
     dz.meta.endpoint_url = "https://datazone.us-east-1.amazonaws.com"
     iam.create_role.return_value = {"Role": {
         "Arn": "arn:aws:iam::123456789012:role/service-role/AmazonSageMakerUserIAMExecutionRole-e2e-log-test",
+        "RoleId": "AROATEST",
     }}
     iam.get_paginator.return_value.paginate.return_value = []
     dz.get_paginator.return_value.paginate.return_value = []
@@ -51,10 +52,18 @@ def test_fixture_deletes_project_before_its_role(clients, monkeypatch):
     dz.delete_environment.side_effect = lambda **_: calls.append("environment")
     dz.delete_project.side_effect = lambda **_: calls.append("project")
     iam.delete_role.side_effect = lambda **_: calls.append("role")
+    arn = "arn:aws:iam::123456789012:policy/SMUSGlueMigration/AROATEST/LogRead"
     iam.get_paginator.return_value.paginate.side_effect = [
-        [{"PolicyNames": ["SMUSGlueJobLogRead-test"]}], [{"AttachedPolicies": []}],
+        [{"PolicyNames": ["PassProjectRole"]}],
+        [{"AttachedPolicies": [{"PolicyArn": arn}]}],
+        [{"Policies": [{"Arn": arn}]}],
+        [{"Versions": [{"VersionId": "v2", "IsDefaultVersion": True}]},
+         {"Versions": [{"VersionId": "v1", "IsDefaultVersion": False}]}],
     ]
     iam.delete_role_policy.side_effect = lambda **_: calls.append("inline-policy")
+    iam.detach_role_policy.side_effect = lambda **_: calls.append("detach")
+    iam.delete_policy_version.side_effect = lambda **_: calls.append("version")
+    iam.delete_policy.side_effect = lambda **_: calls.append("managed-policy")
 
     with ExitStack() as cleanup:
         assert project_fixture.create_project(
@@ -62,7 +71,8 @@ def test_fixture_deletes_project_before_its_role(clients, monkeypatch):
             account="123456789012", domain="dzd-test", profile="profile", members=[],
         )["id"] == "project"
 
-    assert calls == ["environment", "project", "inline-policy", "role"]
+    assert calls == ["environment", "project", "inline-policy", "detach", "version", "managed-policy", "role"]
+    iam.delete_policy_version.assert_called_once_with(PolicyArn=arn, VersionId="v1")
     dz.delete_project.assert_called_once()
 
 

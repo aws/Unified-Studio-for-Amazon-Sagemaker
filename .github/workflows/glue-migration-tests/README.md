@@ -142,8 +142,10 @@ the migration runner's DataZone profile, and obtain default IAM connection crede
 create, pass, inspect, and delete access only for those project roles,
 including attaching and detaching `SageMakerStudioUserIAMDefaultExecutionPolicy`
 and managing inline policies. Allow the runner to read the Glue security
-configuration, get and put inline policies on those roles, and migrate to the
-disposable project buckets. Allow setup to remove test object versions and
+configuration and apply both inline PassRole and managed log grants as documented
+in the tool README, and migrate to the disposable project buckets. Allow setup to
+list, detach, and delete the disposable log policies and their nondefault versions
+under `/SMUSGlueMigration/<PROJECT_ROLE_ID>/`, remove test object versions and
 ToolingLite's `shared/` and `shared/.libs.json` objects and delete the project buckets. The
 ToolingLite provisioning role also needs access to deploy that profile.
 

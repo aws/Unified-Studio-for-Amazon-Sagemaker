@@ -57,10 +57,11 @@ def main(argv=None) -> int:
         return 0
 
     migrations = []
+    log_policies = {}
     for m in plan.matched:
         outcome = migrate.migrate_job(
             sess, job_name=m.job_name, domain_id=m.domain_id, project_id=m.project_id,
-            region=args.region, apply=True)
+            region=args.region, apply=True, log_policies=log_policies)
         migrations.append({"jobName": m.job_name, "domainId": m.domain_id,
                            "projectId": m.project_id, "result": outcome})
     result["applied"] = True

@@ -135,10 +135,85 @@ def test_encrypted_log_grant_resolves_key_alias():
     session.describe_key = describe_key
     result = run(session, apply=True)
     grant = result["logRead"]
-    assert session.policies["exec", grant["policyName"]]["Statement"][1]["Resource"] == LOG_KEY_ARN
+    assert session.managed[grant["policyArn"]]["document"]["Statement"][1]["Resource"] == LOG_KEY_ARN
     session.writes.clear()
     assert not run(session, apply=True)["logRead"]["needsUpdate"]
     assert session.writes == []
+
+
+def test_distinct_log_scopes_share_managed_policy_capacity():
+    session = Session(tags={"AmazonDataZoneProject": "p1"})
+    session.job.update(GlueVersion="5.0", SecurityConfiguration="secured")
+    session.get_security_configuration = lambda **_: {"SecurityConfiguration": {
+        "EncryptionConfiguration": {"CloudWatchEncryption": {
+            "CloudWatchEncryptionMode": "SSE-KMS", "KmsKeyArn": LOG_KEY_ARN,
+        }},
+    }}
+    log_policies = {}
+    for number in range(10):
+        session.job["DefaultArguments"]["--custom-logGroup-prefix"] = f"/team/{'a' * 100}/{number}"
+        run(session, apply=True, log_policies=log_policies)
+
+    assert len(session.policies) == 1  # PassRole, reused by every job.
+    documents = [session.managed[arn]["document"] for arn in session.attached]
+    assert len(documents) == 2
+    statements = [stmt for doc in documents for stmt in doc["Statement"]]
+    groups = [arn for stmt in statements if stmt["Action"] == "kms:Decrypt"
+              for arn in stmt["Condition"]["ArnEquals"]["kms:EncryptionContext:aws:logs:arn"]]
+    assert len(groups) == len(set(groups)) == 20
+    assert all(len(json.dumps(doc, separators=(",", ":"))) <= 6144 for doc in documents)
+    session.writes.clear()
+    assert not run(session, apply=True)["applied"]
+    assert session.writes == []
+
+
+@pytest.mark.parametrize("stale_version_list", [False, True])
+def test_stale_default_cannot_replace_another_jobs_log_grants(monkeypatch, stale_version_list):
+    session = Session(tags={"AmazonDataZoneProject": "p1"})
+    session.job["GlueVersion"] = "5.0"
+    arn = run(session, apply=True)["logRead"]["policyArn"]
+    session.job["DefaultArguments"]["--custom-logGroup-prefix"] = "/next"
+    run(session, apply=True)
+    latest = session.managed[arn]["document"]
+
+    get_policy = session.get_policy
+    monkeypatch.setattr(session, "get_policy", lambda **kw: {"Policy": {
+        **get_policy(**kw)["Policy"], "DefaultVersionId": "v1",
+    }})
+    if stale_version_list:
+        policy_versions = session.policy_versions
+
+        def stale_flags(**kw):
+            return [{"Versions": [
+                {**version, "IsDefaultVersion": version["VersionId"] == "v1"}
+                for version in page["Versions"]
+            ]} for page in policy_versions(**kw)]
+
+        monkeypatch.setattr(session, "policy_versions", stale_flags)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    session.job["DefaultArguments"]["--custom-logGroup-prefix"] = "/third"
+    with pytest.raises(ValueError, match="default version"):
+        run(session, apply=True)
+    assert session.managed[arn]["document"] == latest
+    monkeypatch.undo()
+    run(session, apply=True)
+    scopes = session.managed[arn]["document"]["Statement"][0]["Resource"]
+    assert len(scopes) == 6
+    assert set(latest["Statement"][0]["Resource"]) <= set(scopes)
+
+
+def test_log_grant_preview_includes_existing_scopes():
+    session = Session(tags={"AmazonDataZoneProject": "p1"})
+    session.job["GlueVersion"] = "5.0"
+    arn = run(session, apply=True)["logRead"]["policyArn"]
+    first = session.managed[arn]["document"]["Statement"][0]["Resource"]
+    session.job["DefaultArguments"]["--custom-logGroup-prefix"] = "/next"
+    preview = run(session)["logRead"]
+    proposed = preview["proposedPolicyDocument"]["Statement"][0]["Resource"]
+    assert preview["policyArn"] == arn
+    assert first + preview["policyDocument"]["Statement"][0]["Resource"] == proposed
+    run(session, apply=True)
+    assert session.managed[arn]["document"] == preview["proposedPolicyDocument"]
 
 
 @pytest.mark.parametrize("prefix", ["*", "/aws-glue/jobs?", "x:log-stream:y", "${aws:username}"])
@@ -150,20 +225,36 @@ def test_log_group_arguments_cannot_widen_iam_access(prefix):
     assert session.writes == []
 
 
-def test_already_migrated_job_can_repair_only_log_read_access():
+def test_already_migrated_job_reuses_log_policy_after_attach_fails(monkeypatch):
     session = Session()
     plan = run(session)
     pass_role = plan["passRole"]
     session.policies["exec", pass_role["policyName"]] = pass_role["policyDocument"]
     session.tags["AmazonDataZoneProject"] = "p1"
+    with monkeypatch.context() as patch:
+        def deny_attachment(**_):
+            raise ClientError({"Error": {"Code": "AccessDenied"}}, "AttachRolePolicy")
+        patch.setattr(session, "attach_role_policy", deny_attachment)
+        with pytest.raises(ClientError, match="AccessDenied"):
+            run(session, apply=True)
     repaired = run(session, apply=True)
     assert repaired["skipped"] and repaired["applied"]
     assert not repaired["passRole"]["needsUpdate"]
     log_read = repaired["logRead"]
-    assert session.writes == [("policy", {"RoleName": "exec", "PolicyName": log_read["policyName"]})]
-    assert session.policies["exec", log_read["policyName"]] == log_read["policyDocument"]
+    assert session.writes == [("managed", {"PolicyArn": log_read["policyArn"]}),
+                              ("attach", {"PolicyArn": log_read["policyArn"]})]
+    assert session.managed[log_read["policyArn"]]["document"] == log_read["policyDocument"]
     session.writes.clear()
     assert not run(session, apply=True)["applied"]
+    assert session.writes == []
+
+
+def test_full_attachment_quota_stops_before_migration_writes():
+    session = Session()
+    session.attached.add("arn:aws:iam::aws:policy/ReadOnlyAccess")
+    session.get_account_summary = lambda: {"SummaryMap": {"AttachedPoliciesPerRoleQuota": 1}}
+    with pytest.raises(ValueError, match="No managed policy attachment slots"):
+        run(session, apply=True)
     assert session.writes == []
 
 
@@ -187,7 +278,8 @@ def test_migrating_another_role_keeps_first_grant():
     first = copy.deepcopy(session.policies)
     session.job["Role"] = "arn:aws:iam::111122223333:role/another"
     run(session, apply=True)
-    assert len(session.policies) == 3  # two PassRole grants and one shared log grant
+    assert len(session.policies) == 2
+    assert len(session.attached) == 1
     assert first.items() <= session.policies.items()
 
 
@@ -195,8 +287,9 @@ def test_bare_job_role_is_resolved_with_its_iam_path():
     session = Session(job={**JOB, "Role": "legacy"})
 
     def get_role(RoleName):
-        assert RoleName == "legacy"
-        return {"Role": {"Arn": "arn:aws:iam::111122223333:role/service-role/legacy"}}
+        if RoleName == "legacy":
+            return {"Role": {"Arn": "arn:aws:iam::111122223333:role/service-role/legacy"}}
+        return Session.get_role(session, RoleName)
 
     session.get_role = get_role
     plan = run(session)["passRole"]
@@ -258,4 +351,4 @@ def test_cli_previews_repairs_and_then_skips_existing_job(monkeypatch, capsys):
         banner, body = capsys.readouterr().out.split("\n", 1)
         assert heading in banner
         assert json.loads(body)["applied"] == changed
-    assert [op for op, _ in session.writes] == ["policy", "policy"]
+    assert [op for op, _ in session.writes] == ["policy", "managed", "attach"]

@@ -5,6 +5,8 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
+from migration.glue.managed_logs import policy_path
+
 
 def execution_policy_arn(partition):
     return f"arn:{partition}:iam::aws:policy/SageMakerStudioUserIAMDefaultExecutionPolicy"
@@ -69,6 +71,16 @@ def create_project(cleanup, iam, dz, *, name, partition, account, domain, profil
         for page in iam.get_paginator("list_attached_role_policies").paginate(RoleName=role_name):
             for attached in page["AttachedPolicies"]:
                 iam.detach_role_policy(RoleName=role_name, PolicyArn=attached["PolicyArn"])
+        for page in iam.get_paginator("list_policies").paginate(
+                Scope="Local", PathPrefix=policy_path(role["RoleId"])):
+            for policy in page["Policies"]:
+                arn = policy["Arn"]
+                versions = [version for versions_page in iam.get_paginator("list_policy_versions").paginate(
+                    PolicyArn=arn) for version in versions_page["Versions"]]
+                for version in versions:
+                    if not version["IsDefaultVersion"]:
+                        iam.delete_policy_version(PolicyArn=arn, VersionId=version["VersionId"])
+                iam.delete_policy(PolicyArn=arn)
         ignore_missing(iam.delete_role, "NoSuchEntity", RoleName=role_name)
         wait_for(lambda: ignore_missing(iam.get_role, "NoSuchEntity", RoleName=role_name) is None,
                  f"role {role_name} deletion")

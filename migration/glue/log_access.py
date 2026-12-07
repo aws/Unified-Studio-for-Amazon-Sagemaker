@@ -1,15 +1,12 @@
 """Plan read access to the log groups configured for a Glue job."""
 from __future__ import annotations
 
-import json
 import re
-
-from .passrole import plan_inline_policy
 
 _LOG_GROUP_NAME = re.compile(r"[A-Za-z0-9_./#-]{1,512}")
 
 
-def plan(session, iam, glue, job: dict, job_arn: str, pass_role: dict) -> dict:
+def statements(session, glue, job: dict, job_arn: str, pass_role: dict) -> list[dict]:
     _, partition, _, region, account, _ = job_arn.split(":", 5)
     project_role = pass_role["projectRoleArn"]
     if not project_role.startswith(f"arn:{partition}:iam::{account}:role/"):
@@ -86,5 +83,4 @@ def plan(session, iam, glue, job: dict, job_arn: str, pass_role: dict) -> dict:
                 "ArnEquals": {"kms:EncryptionContext:aws:logs:arn": group_arns},
             },
         })
-    scope = json.dumps([resources, key_arn] if key_arn else resources)
-    return plan_inline_policy(iam, project_role, "SMUSGlueJobLogRead", scope, statements)
+    return statements
