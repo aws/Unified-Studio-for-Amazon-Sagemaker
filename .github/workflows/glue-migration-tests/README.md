@@ -27,6 +27,7 @@ Configure these GitHub repository variables before enabling live runs:
 
 | Variable | Value |
 |---|---|
+| `GS_SMUS_E2E_ENABLED` | Defaults to disabled. Set to `true` after configuring the fixture and role trust to enable live tests. |
 | `GS_SMUS_E2E_ACCOUNT_ID` | AWS account containing the existing fixture |
 | `GS_SMUS_E2E_SETUP_ROLE_ARN` | Setup/cleanup role assumed through GitHub OIDC |
 | `GS_SMUS_E2E_RUNNER_ROLE_ARN` | Migration caller role assumed by the setup role |
