@@ -2,6 +2,7 @@
 import copy
 import io
 import json
+from types import SimpleNamespace
 
 import boto3
 import pytest
@@ -32,6 +33,7 @@ class Session:
         self.tags = tags or {}
         self.writes = []
         self.policies = {}
+        self.managed, self.attached = {}, set()
 
     def client(self, _service, **_kw):
         return self
@@ -48,6 +50,80 @@ class Session:
         self.writes.append(("policy", {"RoleName": RoleName, "PolicyName": PolicyName}))
         self.policies[RoleName, PolicyName] = json.loads(PolicyDocument)
 
+    def get_role(self, RoleName):
+        assert RoleName == "exec"
+        partition = self.get_partition_for_region(self.region_name)
+        return {"Role": {"Arn": f"arn:{partition}:iam::111122223333:role/project/exec", "RoleId": "AROAEXAMPLE"}}
+
+    def get_account_summary(self):
+        return {"SummaryMap": {"AttachedPoliciesPerRoleQuota": 20}}
+
+    def get_paginator(self, operation):
+        if operation == "list_policy_versions":
+            return SimpleNamespace(paginate=self.policy_versions)
+        assert operation == "list_attached_role_policies"
+        return SimpleNamespace(paginate=lambda **_: [{"AttachedPolicies": [
+            {"PolicyArn": arn} for arn in sorted(self.attached)
+        ]}])
+
+    def get_policy(self, PolicyArn):
+        if PolicyArn not in self.managed:
+            raise ClientError({"Error": {"Code": "NoSuchEntity"}}, "GetPolicy")
+        info = self.managed[PolicyArn]
+        return {"Policy": {"Description": info["description"], "AttachmentCount": int(PolicyArn in self.attached),
+                           "PermissionsBoundaryUsageCount": 0, "DefaultVersionId": f"v{info['default']}"}}
+
+    def get_policy_version(self, PolicyArn, VersionId):
+        info = self.managed[PolicyArn]
+        return {"PolicyVersion": {"Document": info["versions"][int(VersionId[1:])]}}
+
+    def create_policy(self, PolicyName, Path, Description, PolicyDocument):
+        partition = self.get_partition_for_region(self.region_name)
+        arn = f"arn:{partition}:iam::111122223333:policy{Path}{PolicyName}"
+        assert arn not in self.managed
+        document = json.loads(PolicyDocument)
+        self.managed[arn] = {"description": Description, "document": document,
+                             "versions": {1: document}, "default": 1}
+        self.writes.append(("managed", {"PolicyArn": arn}))
+        return {"Policy": {"Arn": arn, "DefaultVersionId": "v1"}}
+
+    def attach_role_policy(self, RoleName, PolicyArn):
+        assert RoleName == "exec" and PolicyArn in self.managed
+        self.attached.add(PolicyArn)
+        self.writes.append(("attach", {"PolicyArn": PolicyArn}))
+
+    def policy_versions(self, PolicyArn):
+        info = self.managed[PolicyArn]
+        versions = [{"VersionId": f"v{n}", "CreateDate": n, "IsDefaultVersion": n == info["default"]}
+                    for n in info["versions"]]
+        yield {"Versions": versions[:3]}
+        if versions[3:]:
+            yield {"Versions": versions[3:]}
+
+    def delete_policy_version(self, PolicyArn, VersionId):
+        info = self.managed[PolicyArn]
+        number = int(VersionId[1:])
+        if number == info["default"]:
+            raise ClientError({"Error": {"Code": "DeleteConflict"}}, "DeletePolicyVersion")
+        if number not in info["versions"]:
+            raise ClientError({"Error": {"Code": "NoSuchEntity"}}, "DeletePolicyVersion")
+        del info["versions"][number]
+
+    def create_policy_version(self, PolicyArn, PolicyDocument, SetAsDefault):
+        info = self.managed[PolicyArn]
+        assert len(info["versions"]) < 5
+        version = max(info["versions"]) + 1
+        info["versions"][version] = json.loads(PolicyDocument)
+        self.writes.append(("version", {"PolicyArn": PolicyArn}))
+        if SetAsDefault:
+            self.set_default_policy_version(PolicyArn, f"v{version}")
+        return {"PolicyVersion": {"VersionId": f"v{version}"}}
+
+    def set_default_policy_version(self, PolicyArn, VersionId):
+        info = self.managed[PolicyArn]
+        info["default"] = int(VersionId[1:])
+        info["document"] = info["versions"][info["default"]]
+
     def get_caller_identity(self):
         return {"Account": "111122223333"}
 
@@ -62,7 +138,8 @@ class Session:
 
     def get_connection(self, **_kw):
         if "domainIdentifier" in _kw:
-            return {"environmentUserRole": "arn:aws:iam::111122223333:role/project/exec"}
+            partition = self.get_partition_for_region(self.region_name)
+            return {"environmentUserRole": f"arn:{partition}:iam::111122223333:role/project/exec"}
         raise PermissionError("no access to original connections")
 
     def get_object(self, **_kw):
@@ -96,8 +173,8 @@ def test_migration_preserves_dependencies_and_tags_original_names_last():
     session = Session()
     result = run(session, apply=True)
     assert result["applied"]
-    assert [op for op, _ in session.writes] == ["put", "policy", "copy", "update", "tag"]
-    update = session.writes[3][1]["JobUpdate"]
+    assert [op for op, _ in session.writes] == ["put", "policy", "managed", "attach", "copy", "update", "tag"]
+    update = session.writes[5][1]["JobUpdate"]
     for field in ("Connections", "Role", "NonOverridableArguments"):
         assert update[field] == JOB[field]
     assert update["DefaultArguments"]["--CONNECTION_NAME"] == "legacy-db"
@@ -129,14 +206,14 @@ def test_dry_run_reports_tags_without_writing():
     {"AmazonDataZoneProject": "p1", "AmazonDataZoneDomain": "another-domain"},
     {"AmazonDataZoneProject": "p1", "AmazonDataZoneMigratedJob": "false"},
 ])
-def test_project_owned_job_only_repairs_passrole(apply, tags):
+def test_project_owned_job_only_repairs_iam_grants(apply, tags):
     job = copy.deepcopy(JOB)
     session = Session(job=job, tags=tags)
     result = run(session, apply=apply)
     assert result["alreadyMigrated"]
     assert result["skipped"]
     assert result["applied"] == apply
-    assert [op for op, _ in session.writes] == (["policy"] if apply else [])
+    assert [op for op, _ in session.writes] == (["policy", "managed", "attach"] if apply else [])
 
 
 def test_project_owned_job_skips_without_resolving_bucket():
@@ -144,7 +221,7 @@ def test_project_owned_job_skips_without_resolving_bucket():
     result = migrate.migrate_job(
         session, job_name="job", domain_id="dzd-1", project_id="p1", apply=True)
     assert result["skipped"]
-    assert [op for op, _ in session.writes] == ["policy"]
+    assert [op for op, _ in session.writes] == ["policy", "managed", "attach"]
 
 
 def test_migration_rejects_force_option():
@@ -231,7 +308,7 @@ def test_exact_tag_capacity_counts_overwrites_and_excludes_system_tags(
     session = Session(tags=tags)
     result = run(session, apply=True)
     assert result["applied"]
-    assert [op for op, _ in session.writes] == ["put", "policy", "copy", "update", "tag"]
+    assert [op for op, _ in session.writes] == ["put", "policy", "managed", "attach", "copy", "update", "tag"]
     added = session.writes[-1][1]["TagsToAdd"]
     assert added["AmazonDataZoneProject"] == "p1"
     assert added["AmazonDataZoneMigratedJob"] == "true"
@@ -340,8 +417,11 @@ def test_rollback_without_tag_history_fails_before_writes(apply):
 def test_migration_and_rollback_use_sdk_partition(region, partition):
     session = Session()
     session.region_name = region
+    session.job["Role"] = f"arn:{partition}:iam::111122223333:role/legacy"
     assert migrate._job_arn(session, "job") == f"arn:{partition}:glue:{region}:111122223333:job/job"
-    run(session, apply=True)
+    result = run(session, apply=True)
+    assert result["logRead"]["policyDocument"]["Statement"][0]["Resource"][0] == (
+        f"arn:{partition}:logs:{region}:111122223333:log-group:/aws-glue/jobs/error:log-stream:*")
     saved = json.loads(session.writes[0][1]["Body"])
     rollback.rollback_from_snapshot(session, saved, apply=True)
     for operation, request in session.writes:

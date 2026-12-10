@@ -38,6 +38,12 @@ def test_cli_contacts_domain_region_while_resources_stay_in_us_east_1(
         elif operation.name == "GetRolePolicy":
             return type("Response", (), {"status_code": 404})(), {
                 "Error": {"Code": "NoSuchEntity", "Message": "No grant yet"}}
+        elif operation.name == "GetRole":
+            payload = {"Role": {"Arn": "arn:aws:iam::123456789012:role/project", "RoleId": "AROAEXAMPLE"}}
+        elif operation.name == "ListAttachedRolePolicies":
+            payload = {"AttachedPolicies": []}
+        elif operation.name == "GetAccountSummary":
+            payload = {"SummaryMap": {"AttachedPoliciesPerRoleQuota": 20}}
         elif operation.name == "ListEnvironments":
             payload = {"items": [{"id": "environment"}]}
         elif operation.name == "GetEnvironment":
@@ -72,7 +78,8 @@ def test_cli_contacts_domain_region_while_resources_stay_in_us_east_1(
             ("GetTags", "glue.us-east-1.amazonaws.com", "us-east-1"),
             *[(op, "datazone.us-east-2.api.aws", "us-east-2")
               for op in ["ListConnections", "GetConnection"]],
-            ("GetRolePolicy", "iam.amazonaws.com", "aws-global"),
+            *[(op, "iam.amazonaws.com", "aws-global") for op in
+              ("GetRolePolicy", "GetRole", "ListAttachedRolePolicies", "GetAccountSummary")],
             *[(op, "datazone.us-east-2.api.aws", "us-east-2") for op in domain_operations],
         ]
     else:

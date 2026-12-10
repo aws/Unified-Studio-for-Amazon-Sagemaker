@@ -48,14 +48,20 @@ def main(argv=None) -> int:
     if not args.apply:
         print("=== DRY-RUN (nothing changed) ===")
         _print_summary(plan)
+        if plan.matched:
+            print("Applying adds IAM permissions to each matched job's project role to pass the job's "
+                  "execution role to Glue and read all streams in the configured log groups. For logs "
+                  "encrypted by a Glue security configuration, it also grants scoped KMS decryption. "
+                  "Run the per-job migration dry-run to preview the exact policies.")
         print(json.dumps(result, indent=2, default=str))
         return 0
 
     migrations = []
+    log_policies = {}
     for m in plan.matched:
         outcome = migrate.migrate_job(
             sess, job_name=m.job_name, domain_id=m.domain_id, project_id=m.project_id,
-            region=args.region, apply=True)
+            region=args.region, apply=True, log_policies=log_policies)
         migrations.append({"jobName": m.job_name, "domainId": m.domain_id,
                            "projectId": m.project_id, "result": outcome})
     result["applied"] = True

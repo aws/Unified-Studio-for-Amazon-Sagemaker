@@ -1,15 +1,16 @@
-"""Orchestrate a job's migration: snapshot -> PassRole -> copy -> repoint -> tag."""
+"""Orchestrate a job's migration: snapshot -> project grants -> copy -> repoint -> tag."""
 from __future__ import annotations
 
+import json
 import uuid
 
-from . import datazone_resolve, jobmove, passrole, snapshot
+from . import datazone_resolve, jobmove, log_access, managed_logs, passrole, snapshot
 
 
 def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
                 bucket: str | None = None, region: str = "us-east-2",
                 domain_region: str | None = None,
-                apply: bool = False) -> dict:
+                apply: bool = False, log_policies: dict[str, managed_logs.Policies] | None = None) -> dict:
     """Migrate a single Glue script job into the SMUS project layout.
 
     bucket is OPTIONAL: when omitted it is resolved from DataZone (the project's
@@ -20,7 +21,7 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
     WOULD be sent, mutating nothing.
 
     Jobs whose AmazonDataZoneProject tag matches the target project skip job
-    updates, but still plan/apply the project's PassRole grant.
+    updates, but still plan/apply the project's IAM grants.
     """
     glue = session.client("glue")
     job = glue.get_job(JobName=job_name)["Job"]
@@ -28,7 +29,8 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
     migration_id = uuid.uuid4().hex
 
     # Step 1: already-migrated check (tags live outside the job def).
-    tags = glue.get_tags(ResourceArn=_job_arn(session, job_name)).get("Tags", {})
+    job_arn = _job_arn(session, job_name)
+    tags = glue.get_tags(ResourceArn=job_arn).get("Tags", {})
     already = jobmove.is_already_migrated(job, tags, domain_id, project_id)
 
     result = {
@@ -47,6 +49,22 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
     iam = session.client("iam")
     grant = passrole.plan(iam, datazone, domain_id, project_id, job["Role"])
     result["passRole"] = grant
+    statements = log_access.statements(session, glue, job, job_arn, grant)
+    project_role = grant["projectRoleArn"]
+    if log_policies is None:
+        log_policies = {}
+    if project_role not in log_policies:
+        log_policies[project_role] = managed_logs.Policies(iam, project_role)
+    policies = log_policies[project_role]
+    update = policies.plan(statements)
+    result["logRead"] = {
+        "projectRoleArn": project_role,
+        "policyDocument": {"Version": "2012-10-17", "Statement": statements},
+        "needsUpdate": update is not None,
+    }
+    if update is not None:
+        result["logRead"]["policyArn"] = update[0]
+        result["logRead"]["proposedPolicyDocument"] = json.loads(update[1])
 
     if already:
         result["skipped"] = True
@@ -55,7 +73,8 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
         )
         if apply:
             passrole.apply(iam, grant)
-            result["applied"] = grant["needsUpdate"]
+            policies.apply(update)
+            result["applied"] = grant["needsUpdate"] or update is not None
         return result
 
     s3 = session.client("s3")
@@ -89,6 +108,7 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
 
     # Grant before updating the job; a denied IAM write leaves the job untouched.
     passrole.apply(iam, grant)
+    policies.apply(update)
 
     # 2. Copy script (copy, NOT move -- original stays for rollback).
     result["destKey"] = jobmove.copy_script(
@@ -100,7 +120,7 @@ def migrate_job(session, *, job_name: str, domain_id: str, project_id: str,
 
     # 4. Tag LAST -- the commit marker that flips the job editable in SMUS.
     glue.tag_resource(
-        ResourceArn=_job_arn(session, job_name),
+        ResourceArn=job_arn,
         TagsToAdd=tags_to_add,
     )
 
